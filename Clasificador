@@ -1,0 +1,278 @@
+import os, cv2, time, json, base64, argparse
+import re
+from dotenv import load_dotenv
+from openai import OpenAI
+from collections import deque
+import numpy as np
+
+METADATA = {
+    "papel_carton": {
+        "display": "Papel / Cartón",
+        "bin": "Reciclaje (azul)",
+        "tips": ["Aplana la hoja/caja", "Evita que esté mojado o con comida"],
+        "color": (60, 170, 70),
+    },
+    "plastico": {
+        "display": "Plástico",
+        "bin": "Reciclaje (azul)",
+        "tips": ["Vacía y enjuaga", "Tapa opcional según municipio"],
+        "color": (50, 140, 240),
+    },
+    "metal": {
+        "display": "Metal",
+        "bin": "Reciclaje (azul)",
+        "tips": ["Aplasta la lata", "Evita restos de comida"],
+        "color": (210, 210, 210),
+    },
+    "vidrio": {
+        "display": "Vidrio",
+        "bin": "Reciclaje (verde)",
+        "tips": ["Quita tapa/etiqueta si es posible", "Manipula con cuidado"],
+        "color": (70, 200, 120),
+    },
+    "organico": {
+        "display": "Orgánico",
+        "bin": "Orgánico (marrón/verde)",
+        "tips": ["Evita mezclar con plástico", "Usa bolsa compostable"],
+        "color": (40, 120, 40),
+    },
+    "otro": {
+        "display": "Otro",
+        "bin": "General (gris)",
+        "tips": ["Si dudas, deposita en general", "Consulta guía local"],
+        "color": (128, 128, 128),
+    },
+}
+
+def confidence_band(c):
+    if c >= 0.80: return "Alta"
+    if c >= 0.55: return "Media"
+    return "Baja"
+
+def make_info_panel(label, conf, why, width=420, height=200):
+    """Crea una imagen (panel) aparte con la info de clasificación."""
+    img = np.zeros((height, width, 3), dtype=np.uint8)
+    img[:] = (25, 25, 25)  # fondo oscuro
+
+    meta = METADATA.get(label, METADATA["otro"])
+    color = meta["color"]
+
+    # Título + confianza
+    title = f'{meta["display"]}  –  Conf: {conf:.2f} ({confidence_band(conf)})'
+    cv2.putText(img, title, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.62, color, 2)
+
+    # Contenedor recomendado
+    cv2.putText(img, f'Contenedor: {meta["bin"]}', (12, 56),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.58, (230, 230, 230), 1)
+
+    # Razón (wrap simple)
+    why_txt = (why or "").strip().replace("\n", " ")
+    why_txt = (why_txt[:64] + "…") if len(why_txt) > 64 else why_txt
+    cv2.putText(img, f'Razon: {why_txt}', (12, 84),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.54, (200, 200, 200), 1)
+
+    # Tips
+    tips = meta.get("tips", [])
+    y = 112
+    for i in range(min(2, len(tips))):
+        cv2.putText(img, ("• " + tips[i]), (12, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.54, (200, 200, 200), 1)
+        y += 24
+
+    # Barra de confianza
+    bx, by, bw, bh = 12, height - 16, width - 24, 8
+    cv2.rectangle(img, (bx, by - bh), (bx + bw, by), (90, 90, 90), 1)
+    fill = int(bw * max(0.0, min(conf, 1.0)))
+    cv2.rectangle(img, (bx, by - bh), (bx + fill, by), color, -1)
+
+    return img
+
+def draw_info_panel(frame, label, conf, why):
+    """Panel semi-transparente con datos clave + barra de confianza."""
+    h, w = frame.shape[:2]
+    panel_w = min(440, int(w * 0.50))
+    panel_h = 150
+    x0, y0 = 12, 12
+
+    meta = METADATA.get(label, METADATA["otro"])
+    color = meta["color"]
+
+    # Fondo semi-transparente
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (x0, y0), (x0 + panel_w, y0 + panel_h), (25, 25, 25), -1)
+    frame[:] = cv2.addWeighted(overlay, 0.55, frame, 0.45, 0)
+
+    # Título + confianza
+    title = f'{meta["display"]}  –  Conf: {conf:.2f} ({confidence_band(conf)})'
+    cv2.putText(frame, title, (x0 + 12, y0 + 28), cv2.FONT_HERSHEY_SIMPLEX, 0.70, color, 2)
+
+    # Contenedor recomendado
+    cv2.putText(frame, f'Contenedor: {meta["bin"]}', (x0 + 12, y0 + 56),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.62, (230, 230, 230), 1)
+
+    # Razón breve
+    why_txt = (why or "").strip().replace("\n", " ")[:60]
+    cv2.putText(frame, f'Razon: {why_txt}', (x0 + 12, y0 + 82),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.56, (200, 200, 200), 1)
+
+    # Tips (máx. 2 líneas)
+    tips = meta.get("tips", [])
+    if tips:
+        cv2.putText(frame, "Tips: " + tips[0], (x0 + 12, y0 + 108),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.56, (200, 200, 200), 1)
+        if len(tips) > 1:
+            cv2.putText(frame, "      " + tips[1], (x0 + 12, y0 + 132),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.56, (200, 200, 200), 1)
+
+    # Barra de confianza
+    bx, by, bw, bh = x0 + 12, y0 + panel_h - 12, panel_w - 24, 8
+    cv2.rectangle(frame, (bx, by - bh), (bx + bw, by), (90, 90, 90), 1)
+    fill = int(bw * max(0.0, min(conf, 1.0)))
+    cv2.rectangle(frame, (bx, by - bh), (bx + fill, by), color, -1)
+
+    return frame
+
+# ------------ Config CLI ------------
+parser = argparse.ArgumentParser()
+parser.add_argument("--camera", type=int, default=0, help="ID de la cámara (0 por defecto)")
+parser.add_argument("--interval", type=float, default=0.7, help="segundos entre clasificaciones")
+parser.add_argument("--roi_ratio", type=float, default=0.8, help="ancho/alto del ROI como % del frame (0-1)")
+parser.add_argument("--model", type=str, default="gpt-4o-mini", help="modelo vision")
+parser.add_argument("--threshold", type=float, default=0.55, help="umbral de confianza para mostrar en verde")
+args = parser.parse_args()
+
+# ------------ Tus clases ------------
+CLASSES = ["papel_carton", "plastico", "metal", "vidrio", "organico", "otro"]
+
+# ------------ API Key ------------
+load_dotenv()
+client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+
+# ------------ Utilidades ------------
+def crop_center(frame, ratio: float):
+    h, w = frame.shape[:2]
+    cw, ch = int(w * ratio), int(h * ratio)
+    x1 = (w - cw) // 2
+    y1 = (h - ch) // 2
+    return frame[y1:y1+ch, x1:x1+cw], (x1, y1, cw, ch)
+
+def jpeg_to_data_url(img_bgr, quality=85):
+    ok, buf = cv2.imencode(".jpg", img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    if not ok:
+        raise RuntimeError("No se pudo codificar la imagen a JPEG.")
+    b64 = base64.b64encode(buf).decode("utf-8")
+    return f"data:image/jpeg;base64,{b64}"
+
+def build_prompt():
+    return (
+        "Clasifica la imagen en UNA categoria usando EXACTAMENTE estas etiquetas (sin acentos ni espacios): "
+        '["papel_carton","plastico","metal","vidrio","organico","otro"]. '
+        "Definiciones rapidas: papel_carton = hoja delgada (incluso papel arrugado/bola) o carton corrugado; "
+        "plastico = botellas/bolsas/envases; metal = latas/objetos metalicos; vidrio = botellas/frascos de vidrio; "
+        "organico = restos de comida; otro = lo que no encaje. "
+        "Si dudas entre papel y carton, usa papel_carton. "
+        'Devuelve SOLO un JSON: {"label":"<etiqueta>","confidence":<0-1>,"why":"<breve razon>"}'
+    )
+
+
+def normalize_label(s: str):
+    s = (s or "").lower()
+    s = s.replace(" ", "").replace("á","a").replace("é","e").replace("í","i").replace("ó","o").replace("ú","u").replace("/", "_")
+    # Mapeos comunes
+    mapping = {
+        "papel": "papel_carton",
+        "carton": "papel_carton",
+        "papel_carton": "papel_carton",
+        "plastico": "plastico",
+        "metal": "metal",
+        "vidrio": "vidrio",
+        "organico": "organico",
+        "otro": "otro"
+    }
+    return mapping.get(s, "otro")
+
+def try_json_extract(text: str):
+    # Si por alguna razón el modelo devuelve algo extra, extrae el primer {...}
+    m = re.search(r"\{.*\}", text, re.DOTALL)
+    return json.loads(m.group(0)) if m else {}
+
+def classify_image_data_url(data_url: str, model: str):
+    resp = client.chat.completions.create(
+        model=model,
+        temperature=0,
+        response_format={"type": "json_object"},  # <--- fuerza JSON
+        messages=[
+            {"role": "system", "content": "Eres un clasificador de residuos. Responde en JSON estricto."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": build_prompt()},
+                    {"type": "image_url", "image_url": {"url": data_url}}
+                ]
+            }
+        ]
+    )
+    raw = resp.choices[0].message.content.strip()
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        obj = try_json_extract(raw)
+
+    label = normalize_label(obj.get("label", "otro"))
+    conf = float(obj.get("confidence", 0.0))
+    why = obj.get("why", "")
+    if label not in CLASSES:
+        label = "otro"
+    conf = max(0.0, min(1.0, conf))
+    return label, conf, why
+
+
+
+# ------------ Main ------------
+def main():
+    cap = cv2.VideoCapture(args.camera)
+    if not cap.isOpened():
+        raise RuntimeError("No se pudo abrir la cámara")
+    cv2.namedWindow("Panel", cv2.WINDOW_NORMAL)
+    cv2.resizeWindow("Panel", 460, 220)
+    last_t = 0.0
+    last_label, last_conf, last_why = None, 0.0, ""
+    print("Listo. Coloca el objeto centrado sobre fondo neutro.")
+
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+
+        roi, (x, y, w, h) = crop_center(frame, args.roi_ratio)
+        cv2.rectangle(frame, (x, y), (x+w, y+h), (0, 255, 0), 2)
+
+        now = time.time()
+        if now - last_t >= args.interval:
+            data_url = jpeg_to_data_url(roi, quality=85)
+            try:
+                label, conf, why = classify_image_data_url(data_url, args.model)
+                last_label, last_conf, last_why = label, conf, why
+            except Exception as e:
+                last_label, last_conf, last_why = "error_api", 0.0, str(e)
+            last_t = now
+
+        # Pintar resultado
+        if last_label is not None:
+            panel_img = make_info_panel(last_label, last_conf, last_why, width=460, height=220)
+        else:
+            # Panel vacío mientras no hay predicción
+            panel_img = make_info_panel("otro", 0.0, "Esperando primera clasificacion…", width=460, height=220)
+
+        cv2.imshow("Panel", panel_img)  # <-- ventana separada
+
+        cv2.imshow("Clasificador (OpenAI Vision)", frame)
+        k = cv2.waitKey(1) & 0xFF
+        if k in (27, ord('q')):  # ESC o q
+            break
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+if __name__ == "__main__":
+    main()
